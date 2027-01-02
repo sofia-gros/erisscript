@@ -232,7 +232,9 @@ jobs:
               [ "$smoke_out" = "hello from eris smoke" ]
               env -i PATH="$PKG_ABS/bin:/usr/bin:/bin" ERIS_NO_CACHE=1 "$PKG_ABS/bin/eris" build hello.ers --target wasm32 -o hello.wasm
               [ -s hello.wasm ]
-              echo "wasm32 smoke size: $(wc -c < hello.wasm) bytes"
+              wasm_hdr="$(od -An -tx1 -N8 hello.wasm | tr -d ' \n')"
+              echo "wasm32 smoke size: $(wc -c < hello.wasm) bytes header=$wasm_hdr"
+              [ "$wasm_hdr" = "0061736d01000000" ]
             )
             if [ "${{ matrix.name }}" = "linux-x64" ] && command -v docker >/dev/null 2>&1; then
               for img in ubuntu:22.04 debian:12; do

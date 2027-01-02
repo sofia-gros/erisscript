@@ -78,3 +78,7 @@ with a team identity itself.
 touching the mobile code) builds `examples/hello.ers` for both targets: the
 Android job produces and signature-verifies an APK; the macOS job generates
 the iOS project and builds the unsigned IPA.
+
+## Performance Notes (Android / Mobile)
+
+In long-running frame loops with cyclic heap allocations, the automatic cycle collector may occasionally produce a periodic frame-time spike when collecting accumulated garbage. Use `std:gc` (incremental pause budget / frame pacing) when consistent frame times are required.
