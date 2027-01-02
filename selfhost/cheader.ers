@@ -5,7 +5,7 @@
 import { existsSync, mkdirSync, readFileSync, removeSync, statSync, writeFileSync } from "std:fs";
 import { env, pid, spawnSync } from "std:process";
 import { platform, tmpDir } from "std:os";
-import { join } from "std:path";
+import { canonicalize, dirname, join, normalize } from "std:path";
 import { now } from "std:time";
 import { rtParallelPreprocess } from "./runtime/std_glue.ers";
 import { detectInstallRoot, erisHome } from "./pkg.ers";
@@ -372,6 +372,61 @@ function splitTypeAndName(decl: string): [string, string]? {
   return [ty, name];
 }
 
+export function generateCHeaderSourceFromFile(headerPath: string, wantedNames: string[]): [string?, string?] {
+  const rawNorm = normalize(headerPath);
+  if (!existsSync(rawNorm)) {
+    return [null, `cannot find C header '${headerPath}' (tried '${rawNorm}')`];
+  }
+  const canon = canonicalize(rawNorm);
+  const normPath = canon !== null ? canon : rawNorm;
+  const hdrDir = dirname(normPath);
+  const incEnv = mergedIncludeEnv();
+  const isWin = platform() === "win32";
+  const sep = isWin ? ";" : ":";
+  const effInc = hdrDir.length > 0 ? (incEnv.length > 0 ? `${hdrDir}${sep}${incEnv}` : hdrDir) : incEnv;
+  let fileSig = "";
+  try {
+    const st = statSync(normPath);
+    fileSig = `${st.size}:${st.mtimeMs}`;
+  } catch (e) {}
+  const cacheKey = `file:${normPath}|${fileSig}`;
+  const cached = gPreprocessCache.get(cacheKey);
+  let stdoutText = "";
+  if (cached !== null) {
+    stdoutText = cached;
+  } else {
+    const disk = loadCHeaderDiskCache(cacheKey, effInc);
+    if (disk !== null) {
+      stdoutText = disk;
+      gPreprocessCache.set(cacheKey, stdoutText);
+    } else {
+      const cc = isWin ? "clang" : "cc";
+      const ccArgs: string[] = ["-E", "-P", "-x", "c"];
+      if (effInc.length > 0) {
+        for (const d of effInc.split(sep)) {
+          if (d.length > 0) {
+            ccArgs.push("-I");
+            ccArgs.push(d);
+          }
+        }
+      }
+      const incPath = normPath.replaceAll("\\", "/");
+      const tmpFile = join(tmpDir(), `eris_cheader_in_${pid()}_${now()}_${gCheaderSeq++}.c`);
+      writeFileSync(tmpFile, `#include "${incPath}"\n`);
+      ccArgs.push(tmpFile);
+      const res = spawnSync(cc, ccArgs);
+      try { removeSync(tmpFile); } catch (e) {}
+      if (res.status !== 0) {
+        return [null, `failed to preprocess C header '${normPath}' using '${cc}' (install ${isWin ? "clang" : "gcc/clang"} or pass -I <dir>): ${res.stderr.trim()}`];
+      }
+      stdoutText = res.stdout;
+      gPreprocessCache.set(cacheKey, stdoutText);
+      saveCHeaderDiskCache(cacheKey, effInc, stdoutText);
+    }
+  }
+  return emitCHeaderBindings(stdoutText, wantedNames);
+}
+
 export function generateCHeaderSource(header: string, wantedNames: string[]): [string?, string?] {
   const cached = gPreprocessCache.get(header);
   const incEnv = mergedIncludeEnv();
@@ -402,13 +457,17 @@ export function generateCHeaderSource(header: string, wantedNames: string[]): [s
       const res = spawnSync(cc, ccArgs);
       try { removeSync(tmpFile); } catch (e) {}
       if (res.status !== 0) {
-        return [null, `failed to preprocess C header '${header}': ${res.stderr.trim()}`];
+        return [null, `failed to preprocess C header '${header}' using '${cc}' (install ${isWin ? "clang" : "gcc/clang"} or set ERIS_C_INCLUDE / -I <dir>): ${res.stderr.trim()}`];
       }
       stdoutText = res.stdout;
       gPreprocessCache.set(header, stdoutText);
       saveCHeaderDiskCache(header, incEnv, stdoutText);
     }
   }
+  return emitCHeaderBindings(stdoutText, wantedNames);
+}
+
+function emitCHeaderBindings(stdoutText: string, wantedNames: string[]): [string?, string?] {
   const wanted = new Map<string, bool>();
   for (const w of wantedNames) { wanted.set(w, true); }
 

@@ -6,7 +6,7 @@
 import { readFileSync, existsSync } from "std:fs";
 import { dirname, join, normalize } from "std:path";
 import { env } from "std:process";
-import { generateCHeaderSource, prefetchCHeaders } from "./cheader.ers";
+import { generateCHeaderSource, generateCHeaderSourceFromFile, prefetchCHeaders } from "./cheader.ers";
 import { CheckGraphNode, computeLocalApiHash, fastHashStr, finalizeApiHashes } from "./check_cache.ers";
 import { generateWasmImportSource } from "./wasm_import.ers";
 import { generateJsImportSource, isJsImportPath } from "./js_import.ers";
@@ -926,6 +926,10 @@ class ModuleLoader {
           const wanted: string[] = [];
           for (const pair of imp.names) { wanted.push(pair.a); }
           depIdx = this.loadWasm(rp, wanted);
+        } else if (rp.endsWith(".h")) {
+          const wanted: string[] = [];
+          for (const pair of imp.names) { wanted.push(pair.a); }
+          depIdx = this.loadCFile(rp, wanted);
         } else if (isJsImportPath(rp)) {
           depIdx = this.loadJs(rp, imp.source);
         } else {
@@ -944,6 +948,79 @@ class ModuleLoader {
         mod.deps.push(new ModDep(depIdx, imp));
       }
     }
+    this.order.push(idx);
+    return idx;
+  }
+
+  loadCFile(headerPath: string, wanted: string[]): int {
+    const normPath = normalize(headerPath);
+    const key = `h:${normPath}`;
+    const existing = this.byPath.get(key);
+    if (existing !== null) {
+      const eIdx: int = existing;
+      const mod = this.mods[eIdx];
+      let needReload = false;
+      for (let wi = 0; wi < wanted.length; wi++) {
+        if (!hasName(mod.topNames, wanted[wi])) {
+          needReload = true;
+          break;
+        }
+      }
+      if (!needReload) {
+        return eIdx;
+      }
+      const prev = this.cWanted.get(key);
+      const merged: string[] = [];
+      if (prev !== null) {
+        const pArr: string[] = prev;
+        for (let pi = 0; pi < pArr.length; pi++) {
+          if (!hasName(merged, pArr[pi])) { merged.push(pArr[pi]); }
+        }
+      }
+      for (let wi = 0; wi < wanted.length; wi++) {
+        if (!hasName(merged, wanted[wi])) { merged.push(wanted[wi]); }
+      }
+      const [src2, err2] = generateCHeaderSourceFromFile(normPath, merged);
+      if (err2 !== null || src2 === null) {
+        this.errors.push(err2 !== null ? err2 : `failed to reload C header '${headerPath}'`);
+        return -1;
+      }
+      const [prog2, perrs2] = parse(src2);
+      if (perrs2.length > 0 || prog2 === null) {
+        for (const e of perrs2) {
+          this.errors.push(renderParseError(normPath, src2, e));
+        }
+        return -1;
+      }
+      mod.program = prog2;
+      mod.source = src2;
+      mod.topNames = collectTopNames(prog2);
+      this.cWanted.set(key, merged);
+      return eIdx;
+    }
+    const [src, err] = generateCHeaderSourceFromFile(normPath, wanted);
+    if (err !== null || src === null) {
+      this.errors.push(err !== null ? err : `failed to load C header '${headerPath}'`);
+      return -1;
+    }
+    const [prog, perrs] = parse(src);
+    if (perrs.length > 0 || prog === null) {
+      for (const e of perrs) {
+        this.errors.push(renderParseError(normPath, src, e));
+      }
+      return -1;
+    }
+    const idx = this.mods.length;
+    const safeTag = `hf_${fastHashStr(key).replaceAll("-", "_")}`;
+    const mod = new LoadedMod(normPath, prog, "", safeTag, src);
+    mod.topNames = collectTopNames(prog);
+    this.mods.push(mod);
+    this.byPath.set(key, idx);
+    const saved: string[] = [];
+    for (let wi = 0; wi < wanted.length; wi++) {
+      if (!hasName(saved, wanted[wi])) { saved.push(wanted[wi]); }
+    }
+    this.cWanted.set(key, saved);
     this.order.push(idx);
     return idx;
   }
@@ -1118,7 +1195,8 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
     for (const d of m.deps) {
       depPaths.push(loader.mods[d.idx].path);
     }
-    const contentH = fastHashStr(m.source);
+    const contentRaw = (m.cName.startsWith("hf_") && existsSync(m.path)) ? readFileSync(m.path) : m.source;
+    const contentH = fastHashStr(contentRaw);
     const localApiH = computeLocalApiHash(m.program, m.source);
     const hasReexp = m.program.exports.length > 0 && m.deps.length > 0;
     graphNodes.push(new CheckGraphNode(m.path, contentH, localApiH, depPaths, hasReexp));
@@ -1128,7 +1206,7 @@ export function linkModulesWithDeps(entryPath: string): [Program?, string[], str
   gLinkedGraphNodes = graphNodes;
   const deps: string[] = [];
   for (const m of loader.mods) {
-    if (m.cName.length === 0 && m.path.length > 0) {
+    if ((m.cName.length === 0 || m.cName.startsWith("hf_")) && m.path.length > 0) {
       deps.push(m.path);
     }
   }

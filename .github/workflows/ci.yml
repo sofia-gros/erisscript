@@ -63,6 +63,21 @@ jobs:
           bash scripts/verify_wit_component.sh
           python3 scripts/verify_check_cache_parity.py "$ERIS"
           python3 scripts/bench_incremental_check.py "$ERIS"
+          # Verify direct relative C header import (./c_dir/main.h including sub.h) (#260)
+          HDR_TMP="$(mktemp -d)"
+          mkdir -p "$HDR_TMP/c_dir"
+          printf 'int sub_mul(int a, int b);\n' > "$HDR_TMP/c_dir/sub.h"
+          printf '#include "sub.h"\nint add_and_mul(int a, int b);\n' > "$HDR_TMP/c_dir/main.h"
+          printf 'int sub_mul(int a, int b) { return a * b; }\nint add_and_mul(int a, int b) { return (a + b) + sub_mul(a, b); }\n' > "$HDR_TMP/c_dir/impl.c"
+          cc -O2 -c "$HDR_TMP/c_dir/impl.c" -o "$HDR_TMP/c_dir/impl.o"
+          printf 'import { add_and_mul } from "./c_dir/main.h";\nunsafe { console.log(add_and_mul(3, 4)); }\n' > "$HDR_TMP/main.ers"
+          "$ERIS" check "$HDR_TMP/main.ers"
+          ar rcs "$HDR_TMP/c_dir/libhdrmul.a" "$HDR_TMP/c_dir/impl.o"
+          "$ERIS" build "$HDR_TMP/main.ers" -L "$HDR_TMP/c_dir" --link hdrmul -o "$HDR_TMP/app"
+          hdr_out="$("$HDR_TMP/app")"
+          echo "direct C header smoke: $hdr_out"
+          [ "$hdr_out" = "19" ]
+          rm -rf "$HDR_TMP"
       - name: Self-host determinism check (stage1 vs stage2 --emit-ir)
         env:
           ERIS_RUNTIME: ${{ github.workspace }}/selfhost/runtime/build/liberis_rt_self.a
